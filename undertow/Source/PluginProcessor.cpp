@@ -31,7 +31,7 @@ void Voice::startNow (int n, float v)
 {
     freq = target; glideCoef = 1.f;
     pitchEnv = 1.f; fenv = 0.f; perc = 1.f; midEnv = 1.f;
-    ic1 = ic2 = ic1R = ic2R = 0;
+    ic1 = ic2 = ic1R = ic2R = 0; hpX = hpY = 0;
     note = n; vel = v; gate = true; arm = false; pendingNote = -1;
 }
 
@@ -239,7 +239,7 @@ static juce::AudioProcessorValueTreeState::ParameterLayout layout()
     return { v.begin(), v.end() };
 }
 
-static const char* genIds[] = { "style", "key", "scale", "octave", "bars", "density", "movement", "variation", "gate", "swing", "chords", "ghosts", "accent", "kickGap" };
+static const char* genIds[] = { "style", "key", "scale", "octave", "bars", "density", "movement", "variation", "gate", "swing", "chords", "ghosts", "accent", "kickGap", "keyIn", "playMode" };
 
 UndertowProcessor::UndertowProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
@@ -259,7 +259,7 @@ void UndertowProcessor::parameterChanged (const juce::String& id, float value)
     if (! applyingPreset && ! applyingFeel) presetModified = true;
     if (id == "swing" && ! applyingFeel && ! applyingPreset) swingTouched = true;
     if (id == "style" && ! applyingPreset) { swingTouched = false; pendingSwingStyle = (int) value; }
-    const bool playOnly = id == "key" || id == "scale" || id == "octave" || id == "swing" || id == "gate" || id == "kickGap";
+    const bool playOnly = id == "key" || id == "scale" || id == "octave" || id == "swing" || id == "gate" || id == "kickGap" || id == "keyIn" || id == "playMode";
     if (! applyingPreset && ! playOnly) fromProject = false;
     if (playOnly) renderDirty = true;
     else dirty = true;
@@ -349,7 +349,7 @@ void UndertowProcessor::recallSlot (int i)
     applyingPreset = false;
     dirty = false; renderDirty = false;
     seeds = s.seeds; edited = s.edited; fromProject = true;
-    { const juce::SpinLock::ScopedLockType l (patLock); pattern = s.pat; rebuildEvents(); liveTake = seeds.take; stagedReady = false; }
+    { const juce::SpinLock::ScopedLockType l (patLock); pattern = s.pat; liveTake = seeds.take; liveTakeAtomic.store (seeds.take, std::memory_order_relaxed); stagedEvPtr.store (nullptr, std::memory_order_release); stagedConsumed.store (false, std::memory_order_relaxed); stagedTake = 0xffffffffu; publishEvents (pattern, seeds.take); }
     patternVersion++; currentSlot = i;
 }
 void UndertowProcessor::clearSlot (int i) { slots[(size_t) i] = {}; if (currentSlot == i) currentSlot = -1; }
@@ -371,7 +371,7 @@ void UndertowProcessor::applyEdit (std::vector<ut::Note> notes)
 {
     std::sort (notes.begin(), notes.end(), [] (const ut::Note& a, const ut::Note& b) { return a.step < b.step; });
     edited = true; fromProject = true;
-    { const juce::SpinLock::ScopedLockType l (patLock); pattern = std::move (notes); rebuildEvents(); liveTake = seeds.take; stagedReady = false; }
+    { const juce::SpinLock::ScopedLockType l (patLock); pattern = std::move (notes); liveTake = seeds.take; liveTakeAtomic.store (seeds.take, std::memory_order_relaxed); stagedEvPtr.store (nullptr, std::memory_order_release); stagedConsumed.store (false, std::memory_order_relaxed); stagedTake = 0xffffffffu; publishEvents (pattern, seeds.take); }
     patternVersion++;
 }
 
@@ -380,7 +380,19 @@ bool UndertowProcessor::isBusesLayoutSupported (const BusesLayout& l) const
     return l.getMainOutputChannelSet() == juce::AudioChannelSet::stereo() || l.getMainOutputChannelSet() == juce::AudioChannelSet::mono();
 }
 
-void UndertowProcessor::prepareToPlay (double s, int) { sr = s; voice.sr = s; kick.sr = s; }
+void UndertowProcessor::prepareToPlay (double s, int)
+{
+    sr = std::max (8000.0, s);
+    voice.sr = sr; voice.reset();
+    kick.sr = sr; kick.t = 1e9; kick.ph = 0;
+    duck = 1.f; duckGoal = 1.f; duckHold = 0;
+    sounding = -1; soundingLo = 0; soundingHi = 0;
+    heldNotes.fill (0);
+    wasPlaying = false; lastHostEnd = -1; hostOffset = 0;
+    smGain = juce::Decibels::decibelsToGain (p ("volume"));
+    smTone = p ("tone");
+    smDrive = p ("drive");
+}
 
 ut::Params UndertowProcessor::currentParams() const
 {
@@ -396,7 +408,8 @@ ut::Params UndertowProcessor::currentParams() const
 int UndertowProcessor::rootMidi() const
 {
     int key = (int) p ("key");
-    if ((p ("keyIn") > 0.5f || playMode() == 1) && midiLatch >= 0) key = midiLatch;
+    const int ml = midiLatch.load (std::memory_order_relaxed);
+    if ((p ("keyIn") > 0.5f || playMode() == 1) && ml >= 0) key = ml;
     key = (key % 12 + 12) % 12;
     int base = 24 + key;                 // C1
     while (base < 28) base += 12;        // E1, 41 Hz
@@ -413,18 +426,22 @@ void UndertowProcessor::regenerate()
     {
         const juce::SpinLock::ScopedLockType l (patLock);
         pattern = std::move (pat);
-        rebuildEvents();
         liveTake = seeds.take;
-        stagedReady = false;
+        liveTakeAtomic.store (seeds.take, std::memory_order_relaxed);
+        stagedEvPtr.store (nullptr, std::memory_order_release);
+        stagedConsumed.store (false, std::memory_order_relaxed);
+        stagedTake = 0xffffffffu;
+        publishEvents (pattern, seeds.take);
     }
     cycleArmed = false;
     patternVersion++;
 }
 
-void UndertowProcessor::buildEvents (const std::vector<ut::Note>& pat, std::vector<Ev>& out, double& loop) const
+void UndertowProcessor::buildEvents (const std::vector<ut::Note>& pat, std::vector<Ev>& out, double& loop, int& builtRoot) const
 {
     out.clear();
     const float sw = swing(); const int root = rootMidi(), sc = scale(), style = (int) p ("style");
+    builtRoot = root;
     const float gate = p ("gate"), gap = p ("kickGap"), tempo = std::max (1.f, bpm.load());
     loop = std::max (4.0, bars() * 4.0);
     for (size_t i = 0; i < pat.size(); ++i)
@@ -443,11 +460,22 @@ void UndertowProcessor::buildEvents (const std::vector<ut::Note>& pat, std::vect
     }
     std::sort (out.begin(), out.end(), [] (const Ev& a, const Ev& b) { return a.beat < b.beat || (a.beat == b.beat && ! a.on && b.on); });
 }
+void UndertowProcessor::publishEvents (const std::vector<ut::Note>& pat, uint32_t take)
+{
+    // Pick a ring slot that is NOT the currently active audio-thread snapshot
+    const EvSnap* cur = liveEv.load (std::memory_order_acquire);
+    int next = (evWriteIdx + 1) % 3;
+    if (&evRing[(size_t) next] == cur) next = (next + 1) % 3;
+    evWriteIdx = next;
+    auto& slot = evRing[(size_t) next];
+    buildEvents (pat, slot.ev, slot.loop, slot.builtRoot);
+    slot.take = take;
+    loopBeats.store (slot.loop, std::memory_order_relaxed);
+    liveEv.store (&slot, std::memory_order_release);
+}
 void UndertowProcessor::rebuildEvents()
 {
-    double loop = loopBeats.load();
-    buildEvents (pattern, events, loop);
-    loopBeats.store (loop);
+    publishEvents (pattern, liveTakeAtomic.load (std::memory_order_relaxed));
 }
 
 void UndertowProcessor::timerCallback()
@@ -461,22 +489,31 @@ void UndertowProcessor::timerCallback()
         applyingFeel = false;
     }
     wrapped.exchange (false);
+    // If the audio thread switched to the staged EVOLVE take, sync pattern and publish into the ring so stagedSnap can be reused.
+    if (stagedConsumed.exchange (false, std::memory_order_acquire))
+    {
+        const juce::SpinLock::ScopedLockType l (patLock);
+        pattern = stagedPat;
+        liveTake = stagedTake;
+        publishEvents (pattern, stagedTake);
+        stagedEvPtr.store (nullptr, std::memory_order_release);
+        patternVersion++;
+    }
     // Prebuild the next EVOLVE take here, off the audio thread. The audio thread swaps it at the loop boundary.
     if (p ("evolve") > 0.5f && ! edited && ! fromProject.load() && bars() > 1)
     {
-        const uint32_t req = stageRequest.load();
-        bool fresh = false;
-        {
-            const juce::SpinLock::ScopedTryLockType peek (patLock);
-            if (peek.isLocked()) fresh = ! stagedReady || stagedTake != req;
-        }
-        if (fresh)
+        const uint32_t req = stageRequest.load (std::memory_order_relaxed);
+        const bool curIsStaged = liveEv.load (std::memory_order_acquire) == &stagedSnap;
+        if (! curIsStaged && (stagedEvPtr.load (std::memory_order_acquire) == nullptr || stagedTake != req))
         {
             auto P = currentParams(); P.take = req;
             auto pat = generate (P);
-            std::vector<Ev> ev; double loop = 0; buildEvents (pat, ev, loop);
-            const juce::SpinLock::ScopedLockType l (patLock);
-            stagedPat = std::move (pat); stagedEv = std::move (ev); stagedTake = req; stagedReady = true;
+            stagedEvPtr.store (nullptr, std::memory_order_release);
+            buildEvents (pat, stagedSnap.ev, stagedSnap.loop, stagedSnap.builtRoot);
+            stagedSnap.take = req;
+            stagedPat = std::move (pat);
+            stagedTake = req;
+            stagedEvPtr.store (&stagedSnap, std::memory_order_release);
         }
     }
     if (fromProject.load()) { dirty = false; } // a loaded pattern stays until the user touches a generator control
@@ -520,6 +557,7 @@ void UndertowProcessor::processBlock (juce::AudioBuffer<float>& buf, juce::MidiB
     const int mode = playMode();
     struct InEv { int smp; int note; bool on; bool all; };
     InEv in[160]; int nIn = 0;
+    const bool keyInOn = p ("keyIn") > 0.5f || mode == 1;
     int heldCount = 0;
     for (int i = 0; i < 128; ++i) if (heldNotes[(size_t) i]) ++heldCount;
     for (const auto md : midi)
@@ -528,31 +566,24 @@ void UndertowProcessor::processBlock (juce::AudioBuffer<float>& buf, juce::MidiB
         const int smp = juce::jlimit (0, std::max (0, n - 1), md.samplePosition);
         if (msg.isAllNotesOff() || msg.isAllSoundOff())
         {
-            heldNotes.fill (0); heldCount = 0;
             if (nIn < 160) in[nIn++] = { smp, 0, false, true };
         }
         else if (msg.isNoteOn())
         {
             const int nn = juce::jlimit (0, 127, msg.getNoteNumber());
-            if (! heldNotes[(size_t) nn]) ++heldCount;
-            heldNotes[(size_t) nn] = 1;
-            if (p ("keyIn") > 0.5f || mode == 1) midiLatch = nn % 12; // latch on note-on only; the key parameter stays put
+            if (keyInOn)
+            {
+                const int nextLatch = nn % 12;
+                if (midiLatch.exchange (nextLatch, std::memory_order_relaxed) != nextLatch)
+                    renderDirty.store (true, std::memory_order_relaxed);
+            }
             if (nIn < 160) in[nIn++] = { smp, nn, true, false };
         }
         else if (msg.isNoteOff())
         {
             const int nn = juce::jlimit (0, 127, msg.getNoteNumber());
-            if (heldNotes[(size_t) nn]) --heldCount;
-            heldNotes[(size_t) nn] = 0;
             if (nIn < 160) in[nIn++] = { smp, nn, false, false };
         }
-    }
-    // Replay the block from the count at sample 0. heldNotes is already the end state, for the next block.
-    for (int i = nIn - 1; i >= 0; --i)
-    {
-        if (in[i].all) continue;
-        if (in[i].on) { if (heldCount > 0) --heldCount; }
-        else ++heldCount;
     }
     if (mode != 2) midi.clear();
 
@@ -577,12 +608,15 @@ void UndertowProcessor::processBlock (juce::AudioBuffer<float>& buf, juce::MidiB
         voice.allOff(); sounding = -1;
     };
 
-    double hostBpm = 128; bool hostPlaying = false; double ppq = 0;
+    double hostBpm = 128; bool hostPlaying = false; bool hostLooping = false; double ppq = 0;
+    double loopStart = -1, loopEnd = -1;
     if (auto* ph = getPlayHead())
         if (auto pos = ph->getPosition())
         {
             if (auto b = pos->getBpm()) hostBpm = *b;
             hostPlaying = pos->getIsPlaying();
+            hostLooping = pos->getIsLooping();
+            if (auto lp = pos->getLoopPoints()) { loopStart = lp->ppqStart; loopEnd = lp->ppqEnd; }
             if (auto q = pos->getPpqPosition()) ppq = *q;
         }
     bpm = (float) hostBpm;
@@ -591,11 +625,37 @@ void UndertowProcessor::processBlock (juce::AudioBuffer<float>& buf, juce::MidiB
     const bool playing = hostPlaying || internal;
     if (internal) { if (! wasPlaying) internalPpq = 0; ppq = internalPpq; }
     const double bps = hostBpm / 60.0 / sr;
+    const double loopNowHint = std::max (4.0, loopBeats.load (std::memory_order_relaxed));
     if (hostPlaying)
     {
         if (! wasPlaying || lastHostEnd < 0) hostOffset = 0;
-        else if (ppq < lastHostEnd - 0.05) hostOffset += lastHostEnd - ppq;
-        else if (ppq > lastHostEnd + 0.5) hostOffset = 0;
+        else if (ppq < lastHostEnd - 0.05)
+        {
+            const double jump = lastHostEnd - ppq;
+            bool isShortLoopWrap = false;
+            if (hostLooping && loopEnd > loopStart)
+            {
+                const double span = loopEnd - loopStart;
+                isShortLoopWrap = span < loopNowHint - 0.05
+                    && std::abs (lastHostEnd - loopEnd) < 0.25
+                    && std::abs (ppq - loopStart) < 0.25;
+            }
+            else if (loopEnd <= loopStart && jump > 0.5 && jump < loopNowHint - 0.05)
+            {
+                // Host didn't populate loopPoints: treat clean bar-boundary wraps (e.g. 1-bar or 2-bar loop) as a loop wrap,
+                // and mid-bar seeks back to an earlier position as a playhead relocate.
+                const double remEnd = std::abs (lastHostEnd - std::round (lastHostEnd / 4.0) * 4.0);
+                const double remStart = std::abs (ppq - std::round (ppq / 4.0) * 4.0);
+                isShortLoopWrap = remEnd < 0.12 && remStart < 0.12;
+            }
+            if (isShortLoopWrap) hostOffset += jump;
+            else { hostOffset = 0; releaseAll (0); }
+        }
+        else if (ppq > lastHostEnd + 0.5)
+        {
+            hostOffset = 0;
+            releaseAll (0);
+        }
         lastHostEnd = ppq + n * bps;
         ppq += hostOffset;
     }
@@ -620,59 +680,69 @@ void UndertowProcessor::processBlock (juce::AudioBuffer<float>& buf, juce::MidiB
     const int styleNow = (int) p ("style");
     const double loopNow = std::max (4.0, loopBeats.load());
 
+    const EvSnap* activeSnap = liveEv.load (std::memory_order_acquire);
+    const double snapLoop = activeSnap ? std::max (4.0, activeSnap->loop) : loopNow;
+    const int curRoot = rootMidi();
+
     auto takeFor = [&] (double q) -> uint32_t {
         if (! playing || p ("evolve") < 0.5f || edited || fromProject.load() || bars() < 2) return seeds.take;
-        const long long cyc = (long long) std::floor (q / loopNow);
+        const long long cyc = (long long) std::floor (q / snapLoop);
         if (! cycleArmed.load()) { cycleOrigin.store (cyc); cycleArmed.store (true); }
         const long long origin = cycleOrigin.load();
         if (cyc <= origin) return seeds.take;
         return seeds.take + (uint32_t) (cyc - origin);
     };
-    auto installTake = [&] (uint32_t want) {
-        if (want == liveTake && ! events.empty()) return;
-        if (stagedReady && stagedTake == want)
+    auto tryInstallStaged = [&] (uint32_t want) {
+        if (want == liveTakeAtomic.load (std::memory_order_relaxed)) return;
+        const EvSnap* st = stagedEvPtr.load (std::memory_order_acquire);
+        if (st && st->take == want)
         {
-            pattern.swap (stagedPat); events.swap (stagedEv); stagedReady = false;
+            activeSnap = st;
+            liveEv.store (st, std::memory_order_release);
+            liveTakeAtomic.store (want, std::memory_order_relaxed);
+            stagedConsumed.store (true, std::memory_order_release);
         }
-        else if (! fromProject.load() && ! edited)
-        {
-            auto P = currentParams(); P.take = want;
-            pattern = generate (P);
-            rebuildEvents();
-        }
-        liveTake = want;
-        patternVersion++;
     };
 
-    juce::SpinLock::ScopedTryLockType lock (patLock);
-    if (playing && lock.isLocked() && ! (mode == 2))
+    if (playing && activeSnap && mode != 2)
     {
         const double p0 = ppq, p1 = ppq + n * bps;
         const uint32_t want0 = takeFor (p0);
         const uint32_t want1 = takeFor (std::max (p0, p1 - 1.0e-9));
-        if (patternVersion.load() != 0 && want0 != liveTake) installTake (want0);
+        if (want0 != liveTakeAtomic.load (std::memory_order_relaxed)) tryInstallStaged (want0);
         auto gather = [&] (double a, double b) {
-            for (auto& e : events)
+            const double lp = std::max (4.0, activeSnap->loop);
+            const int transpose = curRoot - activeSnap->builtRoot;
+            for (const auto& raw : activeSnap->ev)
             {
-                double k = std::ceil ((a - e.beat) / loopNow);
-                for (double t = e.beat + k * loopNow; t < b && nHits < 160; t += loopNow)
+                double k = std::ceil ((a - raw.beat) / lp);
+                for (double t = raw.beat + k * lp; t < b && nHits < 160; t += lp)
                     if (t >= a - 1.0e-9)
+                    {
+                        Ev e = raw;
+                        if (transpose != 0)
+                        {
+                            int m = e.note + transpose;
+                            while (m < 28) m += 12;
+                            e.note = juce::jlimit (0, 127, m);
+                        }
                         hits[nHits++] = { juce::jlimit (0, n - 1, (int) ((t - p0) / bps)), e };
+                    }
             }
         };
-        const double boundary = (std::floor (p0 / loopNow) + 1.0) * loopNow;
+        const double boundary = (std::floor (p0 / snapLoop) + 1.0) * snapLoop;
         if (want1 != want0 && boundary > p0 && boundary < p1)
         {
             gather (p0, boundary);
-            installTake (want1);
+            tryInstallStaged (want1);
             gather (boundary, p1);
         }
         else
         {
-            if (want0 != liveTake) installTake (want0);
+            if (want0 != liveTakeAtomic.load (std::memory_order_relaxed)) tryInstallStaged (want0);
             gather (p0, p1);
         }
-        stageRequest.store (liveTake + 1);
+        stageRequest.store (liveTakeAtomic.load (std::memory_order_relaxed) + 1, std::memory_order_relaxed);
         if (kickOn && p1 > p0)
             for (double s = std::ceil (p0 * 4.0); s < p1 * 4.0 - 1.0e-9 && nKicks < 48; s += 1.0)
             {
@@ -689,10 +759,8 @@ void UndertowProcessor::processBlock (juce::AudioBuffer<float>& buf, juce::MidiB
             { hits[b] = hits[b - 1]; --b; }
             hits[b] = key;
         }
-        uiBeat = (float) std::fmod (p0 < 0 ? p0 + loopNow * std::ceil (-p0 / loopNow) : p0, loopNow);
+        uiBeat = (float) std::fmod (p0 < 0 ? p0 + snapLoop * std::ceil (-p0 / snapLoop) : p0, snapLoop);
     }
-    else if (! lock.isLocked() && playing && mode != 2)
-        releaseAll (0); // don't drop note-offs on the floor when the pattern lock is busy
 
     auto* Lch = buf.getWritePointer (0); auto* Rch = buf.getNumChannels() > 1 ? buf.getWritePointer (1) : nullptr;
     int hi = 0, ki = 0, ii = 0; float peak = 0;
@@ -705,17 +773,23 @@ void UndertowProcessor::processBlock (juce::AudioBuffer<float>& buf, juce::MidiB
     }
     const float duckCoef = 1.f - std::exp (-1.f / (0.002f * (float) std::max (1.0, sr)));  // 2 ms down, click-free
     const float duckRel  = 1.f - std::exp (-1.f / (0.060f * (float) std::max (1.0, sr)));  // ~60 ms back up, no pumping tick
+    const float smCoef   = 1.f - std::exp (-1.f / (0.005f * (float) std::max (1.0, sr)));  // 5 ms parameter smoother
+    const float targetGain = muted ? 0.f : gain;
     bool patternGate = mode != 1 || heldCount > 0;
     for (int i = 0; i < n; ++i)
     {
         while (ii < nIn && in[ii].smp <= i)
         {
             const InEv e = in[ii++];
-            if (e.all) { heldCount = 0; if (mode == 2) releaseAll (i); }
-            else if (e.on) { ++heldCount; if (mode == 2) { voice.noteOn (e.note, 0.9f, false, glide); pitchSet (e.note, true); sounding = e.note; } }
+            if (e.all) { heldNotes.fill (0); heldCount = 0; if (mode == 2) releaseAll (i); }
+            else if (e.on)
+            {
+                if (! heldNotes[(size_t) e.note]) { heldNotes[(size_t) e.note] = 1; ++heldCount; }
+                if (mode == 2) { voice.noteOn (e.note, 0.9f, false, glide); pitchSet (e.note, true); sounding = e.note; }
+            }
             else
             {
-                if (heldCount > 0) --heldCount;
+                if (heldNotes[(size_t) e.note]) { heldNotes[(size_t) e.note] = 0; if (heldCount > 0) --heldCount; }
                 if (mode == 2 && pitchOn (e.note)) { voice.noteOff (e.note); pitchSet (e.note, false); if (sounding == e.note) sounding = -1; }
             }
         }
@@ -750,10 +824,12 @@ void UndertowProcessor::processBlock (juce::AudioBuffer<float>& buf, juce::MidiB
         if (duckHold > 0) --duckHold; else duckGoal = 1.f;
         if (! kickOn) duckGoal = 1.f;
         duck += (duckGoal - duck) * (duckGoal < duck ? duckCoef : duckRel);
+        smGain  += (targetGain - smGain) * smCoef;
+        smTone  += (tone - smTone) * smCoef;
+        smDrive += (drv - smDrive) * smCoef;
         float ls = 0, rs = 0;
-        voice.render (sound, tone, drv, ls, rs);
-        if (muted) ls = rs = 0;
-        else { ls *= gain; rs *= gain; }
+        voice.render (sound, smTone, smDrive, ls, rs);
+        ls *= smGain; rs *= smGain;
         if (kickOn) { ls *= duck; rs *= duck; }
         const float k = kickOn ? kick.render() * 0.42f : 0.f;
         // Soft limiter with real headroom: linear to -5 dBFS, then a smooth knee that can never pass
@@ -906,7 +982,10 @@ void UndertowProcessor::setStateInformation (const void* d, int s)
                 pattern = notes;
                 rebuildEvents();
                 liveTake = seeds.take;
-                stagedReady = false;
+                liveTakeAtomic.store (seeds.take, std::memory_order_relaxed);
+                stagedEvPtr.store (nullptr, std::memory_order_release);
+                stagedConsumed.store (false, std::memory_order_relaxed);
+                stagedTake = 0xffffffffu;
             }
             patternVersion++;
             dirty = false; renderDirty = false;

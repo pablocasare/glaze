@@ -172,6 +172,90 @@ int main (int argc, char** argv)
                      ok1 ? "PASS" : "FAIL", ok2 ? "PASS" : "FAIL", ok3 ? "PASS" : "FAIL", ok4 ? "PASS" : "FAIL", ok5 ? "PASS" : "FAIL", ok6 ? "PASS" : "FAIL");
         failures += ! ok1 + ! ok2 + ! ok3 + ! ok4 + ! ok5 + ! ok6;
     }
+    // Clipping & NaN audit across all 6 sounds at max drive + max volume + kick preview
+    {
+        float worstPeak = 0.f; bool allFinite = true;
+        for (int snd = 0; snd < 6; ++snd)
+        {
+            UndertowProcessor a; a.prepareToPlay (48000, 256);
+            setP (a, "sound", (float) snd); setP (a, "drive", 1.f); setP (a, "tone", 1.f);
+            setP (a, "volume", 6.f); setP (a, "kick", 1.f); a.pump(); a.regenerate();
+            a.internalPlay = true;
+            juce::AudioBuffer<float> buf (2, 256); juce::MidiBuffer m;
+            for (int blk = 0; blk < 200; ++blk)
+            {
+                a.processBlock (buf, m);
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    const float* d = buf.getReadPointer (ch);
+                    for (int i = 0; i < 256; ++i)
+                    {
+                        if (! std::isfinite (d[i])) allFinite = false;
+                        worstPeak = std::max (worstPeak, std::abs (d[i]));
+                    }
+                }
+            }
+        }
+        const bool ok = allFinite && worstPeak <= 0.875f && worstPeak > 0.2f;
+        std::printf ("%s zero-clipping across all 6 sounds at max drive/vol+kick (worst peak %.4f <= 0.875)\n", ok ? "PASS" : "FAIL", worstPeak);
+        failures += ! ok;
+    }
+    // MIDI Key In actually transposes live emitted MIDI notes immediately on the audio thread
+    {
+        UndertowProcessor a; Head h; h.bpm = 128; a.setPlayHead (&h); a.prepareToPlay (48000, 256);
+        setP (a, "key", 9.f); setP (a, "keyIn", 1.f); setP (a, "evolve", 0.f); a.pump(); a.regenerate();
+        auto collectPitchClasses = [&] (int injectNote) {
+            std::set<int> pcs; juce::AudioBuffer<float> buf (2, 256); juce::MidiBuffer m;
+            for (int blk = 0; blk < 300; ++blk)
+            {
+                m.clear();
+                if (blk == 0 && injectNote >= 0) m.addEvent (juce::MidiMessage::noteOn (1, injectNote, (juce::uint8) 100), 0);
+                a.processBlock (buf, m);
+                for (const auto md : m) if (md.getMessage().isNoteOn()) pcs.insert (md.getMessage().getNoteNumber() % 12);
+                h.ppq += 256 * 128 / 60.0 / 48000;
+            }
+            return pcs;
+        };
+        auto pcsA = collectPitchClasses (-1);
+        auto pcsG = collectPitchClasses (55); // G3 (55 % 12 == 7, -2 semitones from A)
+        const bool ok = ! pcsA.empty() && ! pcsG.empty() && pcsA != pcsG && pcsG.count (7) > 0;
+        std::printf ("%s midi key in live-transposes output MIDI immediately\n", ok ? "PASS" : "FAIL");
+        failures += ! ok;
+    }
+    // Playhead relocate mid-bar snaps back to bar 1 (does not keep counting forward via hostOffset)
+    {
+        UndertowProcessor a; Head h; h.bpm = 128; a.setPlayHead (&h); a.prepareToPlay (48000, 256);
+        setP (a, "bars", 2.f); setP (a, "evolve", 0.f); a.pump(); a.regenerate();
+        juce::AudioBuffer<float> buf (2, 256); juce::MidiBuffer m;
+        // Advance to beat 5.5 (mid-bar 2)
+        while (h.ppq < 5.5) { a.processBlock (buf, m); h.ppq += 256 * 128 / 60.0 / 48000; }
+        // User relocates playhead back to beat 0.0
+        h.ppq = 0.0;
+        a.processBlock (buf, m);
+        const bool snapped = a.uiBeat.load() >= 0.f && a.uiBeat.load() < 0.5f;
+        std::printf ("%s playhead relocate mid-bar snaps back to bar 1 (uiBeat=%.2f)\n", snapped ? "PASS" : "FAIL", a.uiBeat.load());
+        failures += ! snapped;
+    }
+    // Note-Held mode: stray note-off & CC123 All Notes Off never leave heldCount stuck
+    {
+        UndertowProcessor a; Head h; h.bpm = 128; a.setPlayHead (&h); a.prepareToPlay (48000, 256);
+        setP (a, "playMode", 1.f); a.pump(); a.regenerate();
+        juce::AudioBuffer<float> buf (2, 256); juce::MidiBuffer m;
+        m.addEvent (juce::MidiMessage::noteOff (1, 60), 0); // stray note-off with nothing held
+        m.addEvent (juce::MidiMessage::noteOn (1, 60, (juce::uint8) 100), 10);
+        m.addEvent (juce::MidiMessage::allNotesOff (1), 20);
+        a.processBlock (buf, m);
+        int afterOns = 0;
+        for (int blk = 0; blk < 200; ++blk)
+        {
+            m.clear(); a.processBlock (buf, m);
+            for (const auto md : m) if (md.getMessage().isNoteOn()) ++afterOns;
+            h.ppq += 256 * 128 / 60.0 / 48000;
+        }
+        const bool ok = afterOns == 0;
+        std::printf ("%s note-held stray note-off + CC123 stays silent (%d notes)\n", ok ? "PASS" : "FAIL", afterOns);
+        failures += ! ok;
+    }
     std::printf (failures ? "%d FAILURES\n" : "ALL OK\n", failures);
     return failures;
 }

@@ -70,7 +70,7 @@ struct StyleList : juce::Component, public juce::SettableTooltipClient
     void mouseExit (const juce::MouseEvent&) override { hover = -1; repaint(); }
     void mouseDown (const juce::MouseEvent& e) override;
     int rowAt (int y) const { return juce::jlimit (-1, ut::NumStyles - 1, y / rowH()); }
-    int rowH() const { return getHeight() / ut::NumStyles; }
+    int rowH() const { return std::max (1, getHeight() / ut::NumStyles); }
 };
 
 struct PresetBar : juce::Component

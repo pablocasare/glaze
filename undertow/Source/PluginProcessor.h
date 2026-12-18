@@ -32,6 +32,7 @@ struct Voice
         if (n == note) gate = false;
     }
     void allOff() { gate = false; arm = false; pendingNote = -1; note = -1; }
+    void reset() { allOff(); amp = 0; fenv = 0; pitchEnv = 0; perc = 0; midEnv = 0; ic1 = ic2 = ic1R = ic2R = 0; hpX = hpY = 0; dcX = dcY = dcXR = dcYR = 0; }
     void render (int sound, float cutoffOffset, float drive, float& left, float& right);
     void startNow (int n, float v);
 };
@@ -148,15 +149,23 @@ private:
     std::vector<ut::Note> pattern;
 
     struct Ev { double beat; bool on; int note; int vel; bool slide; int idx; };
-    std::vector<Ev> events; // rebuilt with the pattern, read under patLock
+    struct EvSnap { std::vector<Ev> ev; double loop = 8.0; int builtRoot = 33; uint32_t take = 0; };
+    // Lock-free triple-buffered event snapshots: message thread publishes to an inactive slot,
+    // audio thread reads liveEv with zero locking and zero allocations.
+    std::array<EvSnap, 3> evRing;
+    int evWriteIdx = 0;
+    std::atomic<const EvSnap*> liveEv { &evRing[0] };
+    EvSnap stagedSnap;
+    std::vector<ut::Note> stagedPat;
+    std::atomic<const EvSnap*> stagedEvPtr { nullptr };
+    std::atomic<bool> stagedConsumed { false };
+    std::atomic<uint32_t> liveTakeAtomic { 0 };
     std::atomic<double> loopBeats { 8 };
-    void buildEvents (const std::vector<ut::Note>& pat, std::vector<Ev>& out, double& loop) const;
+    void buildEvents (const std::vector<ut::Note>& pat, std::vector<Ev>& out, double& loop, int& builtRoot) const;
+    void publishEvents (const std::vector<ut::Note>& pat, uint32_t take);
     void rebuildEvents();
     uint32_t liveTake = 0;
-    std::vector<ut::Note> stagedPat;
-    std::vector<Ev> stagedEv;
     uint32_t stagedTake = 0xffffffffu;
-    bool stagedReady = false;
     std::atomic<uint32_t> stageRequest { 0 };
     std::atomic<bool> cycleArmed { false };
     std::atomic<long long> cycleOrigin { 0 };
@@ -167,7 +176,8 @@ private:
     uint64_t soundingLo = 0, soundingHi = 0; // MIDI pitches actually held, so a pattern swap can release them
     float duck = 1, duckGoal = 1; // kick sidechain: smooth 2 ms down, ~60 ms back up
     int duckHold = 0;
-    int midiLatch = -1; // root from MIDI, not written back to the host key parameter
+    std::atomic<int> midiLatch { -1 }; // root from MIDI, not written back to the host key parameter
+    float smGain = 0.5f, smTone = 0.f, smDrive = 0.2f; // 1-pole smoothers for click-free automation
     bool applyingFeel = false;
     std::atomic<int> pendingSwingStyle { -1 };
     std::atomic<bool> swingTouched { false };
