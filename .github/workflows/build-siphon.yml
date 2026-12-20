@@ -1,0 +1,53 @@
+name: Build Siphon (macOS app)
+
+on:
+  push:
+    branches: [ main, siphon ]
+    paths: [ 'siphon/**', 'packaging/*Siphon*', '.github/workflows/build-siphon.yml' ]
+    tags: [ 'siphon-v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ninja
+        run: brew install ninja || true
+
+      - name: "Configure (universal, macOS 13+)"
+        run: >
+          cmake -S siphon -B build-siphon -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+
+      - name: Build
+        run: cmake --build build-siphon --config Release --target Siphon
+
+      - name: Ad-hoc sign
+        run: codesign --force --deep --sign - build-siphon/Siphon_artefacts/Release/Siphon.app
+
+      - name: Package
+        run: |
+          mkdir -p dist/Siphon
+          cp -R build-siphon/Siphon_artefacts/Release/Siphon.app dist/Siphon/
+          cp "packaging/Install Siphon.command" dist/Siphon/
+          cp packaging/README-Siphon.txt dist/Siphon/README.txt
+          chmod +x "dist/Siphon/Install Siphon.command"
+          cd dist && ditto -c -k --keepParent Siphon Siphon-mac.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Siphon-mac
+          path: dist/Siphon-mac.zip
+
+      - name: Publish release (when a siphon-v* tag is pushed)
+        if: startsWith(github.ref, 'refs/tags/siphon-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Siphon-mac.zip
