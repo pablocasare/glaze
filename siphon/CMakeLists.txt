@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(SIPHON VERSION 1.0.0)
+project(SIPHON VERSION 1.0.1)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -23,7 +23,7 @@ juce_add_gui_app(Siphon
     PRODUCT_NAME "Siphon"
     COMPANY_NAME "TokenWise"
     BUNDLE_ID com.tokenwise.siphon
-    VERSION 1.0.0
+    VERSION 1.0.1
     PLIST_TO_MERGE "<plist><dict><key>NSScreenCaptureUsageDescription</key><string>Siphon records the audio your Mac is playing so you can drag it into your DAW.</string><key>LSMinimumSystemVersion</key><string>13.0</string></dict></plist>")
 
 juce_add_binary_data(SiphonData SOURCES
@@ -57,3 +57,9 @@ target_link_libraries(Siphon
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)
+
+# BPM/key labelling test (console only, runs on any OS)
+juce_add_console_app(SiphonAnalysisTest PRODUCT_NAME "SiphonAnalysisTest")
+target_sources(SiphonAnalysisTest PRIVATE Tests/AnalysisTest.cpp)
+target_compile_definitions(SiphonAnalysisTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+target_link_libraries(SiphonAnalysisTest PRIVATE juce::juce_dsp PUBLIC juce::juce_recommended_config_flags)

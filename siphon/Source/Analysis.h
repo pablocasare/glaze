@@ -39,24 +39,40 @@ inline double estimateBpm (const std::vector<float>& m, double sr)
         prev = le;
     }
     const double fps = sr / hop;
-    double best = 0, bestBpm = 0;
-    for (double bpm = 80.0; bpm <= 170.0; bpm += 0.5)
+
+    // normalised autocorrelation of the onset curve (mean removed, divided by overlap)
+    double mean = 0;
+    for (auto v : env) mean += v;
+    mean /= frames;
+    for (auto& v : env) v -= (float) mean;
+    const int maxLag = juce::jmin (frames / 2 + 2, (int) (60.0 / 80.0 * fps * 8) + 2);   // 8 beats at 80 BPM is the longest lag scored
+    std::vector<double> ac ((size_t) maxLag, 0.0);
+    for (int lag = 1; lag < maxLag; ++lag)
     {
-        const double lag = 60.0 / bpm * fps;
         double s = 0;
-        for (int mult = 1; mult <= 4; ++mult)
+        for (int f = lag; f < frames; ++f) s += (double) env[(size_t) f] * env[(size_t) (f - lag)];
+        ac[(size_t) lag] = s / (frames - lag);
+    }
+
+    // score each tempo by its beat period and up to 8 multiples (sharper the longer the clip)
+    double best = -1e300, bestBpm = 0;
+    for (double bpm = 80.0; bpm <= 170.0; bpm += 0.05)
+    {
+        double s = 0;
+        for (int k = 1; k <= 8; ++k)
         {
-            const int L0 = (int) std::floor (lag * mult), L1 = L0 + 1;
-            const double fr = lag * mult - L0;
-            for (int f = L1; f < frames; ++f)
-                s += env[(size_t) f] * ((1 - fr) * env[(size_t) (f - L0)] + fr * env[(size_t) (f - L1)]) / mult;
+            const double lag = 60.0 / bpm * fps * k;
+            const int L0 = (int) lag;
+            if (L0 + 1 >= maxLag) break;
+            const double fr = lag - L0;
+            s += (1 - fr) * ac[(size_t) L0] + fr * ac[(size_t) L0 + 1];
         }
         // gentle prior towards club tempos so 3:2 / 2:1 confusions pick the danceable one
         const double d = std::log2 (bpm / 124.0);
         s *= std::exp (-0.5 * (d / 0.4) * (d / 0.4));
         if (s > best) { best = s; bestBpm = bpm; }
     }
-    return bestBpm;
+    return std::round (bestBpm);
 }
 
 inline juce::String estimateKey (const std::vector<float>& m, double sr)

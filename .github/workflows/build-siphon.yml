@@ -3,7 +3,7 @@ name: Build Siphon (macOS app)
 on:
   push:
     branches: [ main, siphon ]
-    paths: [ 'siphon/**', 'packaging/*Siphon*', '.github/workflows/build-siphon.yml' ]
+    paths: [ 'siphon/**', 'packaging/*Siphon*', 'packaging/READ_ME-Siphon-release.txt', '.github/workflows/build-siphon.yml' ]
     tags: [ 'siphon-v*' ]
   workflow_dispatch:
 
@@ -27,10 +27,60 @@ jobs:
           -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
 
       - name: Build
-        run: cmake --build build-siphon --config Release --target Siphon
+        run: cmake --build build-siphon --config Release --target Siphon SiphonAnalysisTest
+
+      - name: Test BPM + key labels
+        run: find build-siphon -name SiphonAnalysisTest -type f -perm -u+x -exec {} \;
 
       - name: Ad-hoc sign
         run: codesign --force --deep --sign - build-siphon/Siphon_artefacts/Release/Siphon.app
+
+      - name: Verify the app (architectures, macOS minimum, signature, launch)
+        run: |
+          APP=build-siphon/Siphon_artefacts/Release/Siphon.app
+          BIN=$APP/Contents/MacOS/Siphon
+          echo "Architectures: $(lipo -archs "$BIN")"
+          lipo -archs "$BIN" | grep -q arm64 && lipo -archs "$BIN" | grep -q x86_64
+          echo "LSMinimumSystemVersion: $(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$APP/Contents/Info.plist")"
+          echo "Version: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+          for a in arm64 x86_64; do echo "$a minos: $(vtool -arch $a -show-build "$BIN" | awk '/minos/{print $2}')"; done
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          open "$APP"
+          sleep 12
+          pgrep -x Siphon && echo "Siphon launched and is still running after 12 s"
+          screencapture -x launch.png || true
+          pkill -x Siphon || true
+          sleep 2
+          if ls ~/Library/Logs/DiagnosticReports/Siphon* 2>/dev/null; then echo "crash report found"; exit 1; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Siphon-launch-screenshot
+          path: launch.png
+          if-no-files-found: ignore
+
+      - name: Package for Payhip (TokenWise-Siphon-macOS.zip)
+        run: |
+          rm -rf pay && mkdir -p pay/TokenWise-Siphon-macOS
+          ditto build-siphon/Siphon_artefacts/Release/Siphon.app pay/TokenWise-Siphon-macOS/Siphon.app
+          cp "packaging/Install Siphon.command" pay/TokenWise-Siphon-macOS/
+          chmod +x "pay/TokenWise-Siphon-macOS/Install Siphon.command"
+          cp packaging/READ_ME-Siphon-release.txt pay/TokenWise-Siphon-macOS/READ_ME.txt
+          xattr -cr pay/TokenWise-Siphon-macOS
+          find pay -name .DS_Store -delete
+          cd pay && ditto -c -k --norsrc --keepParent TokenWise-Siphon-macOS TokenWise-Siphon-macOS.zip
+          echo "ZIP SIZE BYTES: $(stat -f %z TokenWise-Siphon-macOS.zip)"
+          ls -lh TokenWise-Siphon-macOS.zip
+          shasum -a 256 TokenWise-Siphon-macOS.zip
+          unzip -l TokenWise-Siphon-macOS.zip | tail -n 3
+          # round-trip check: unzip and make sure the app still verifies
+          mkdir t && ditto -x -k TokenWise-Siphon-macOS.zip t && codesign --verify --deep --strict t/TokenWise-Siphon-macOS/Siphon.app && echo "unzipped app verifies OK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TokenWise-Siphon-macOS
+          path: pay/TokenWise-Siphon-macOS.zip
+          compression-level: 0
 
       - name: Package
         run: |
