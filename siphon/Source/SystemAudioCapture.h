@@ -3,8 +3,9 @@
 #include <functional>
 #include <memory>
 
-// Captures everything the Mac is playing (all apps, minus Siphon itself) as stereo float audio.
+// Captures everything the computer is playing as stereo float audio.
 // macOS: ScreenCaptureKit (macOS 13+, needs "Screen & System Audio Recording" permission).
+// Windows: WASAPI loopback of the default output device (Windows 10+).
 // Other platforms: a stub that reports it isn't supported.
 class SystemAudioCapture
 {

@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.22)
 project(SIPHON VERSION 1.0.1)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Windows: static C++ runtime so Siphon.exe runs without installing the VC++ redistributable
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Siphon: records any audio your Mac plays (system audio via ScreenCaptureKit) and lets you drag it into your DAW.
 # Needs macOS 13+ (configure with -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0).
@@ -38,6 +40,9 @@ if (APPLE)
     target_sources(Siphon PRIVATE Source/SystemAudioCapture_mac.mm)
     set_source_files_properties(Source/SystemAudioCapture_mac.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
     target_link_libraries(Siphon PRIVATE "-framework ScreenCaptureKit" "-framework CoreMedia" "-framework AVFoundation")
+elseif (WIN32)
+    target_sources(Siphon PRIVATE Source/SystemAudioCapture_win.cpp)
+    target_link_libraries(Siphon PRIVATE ole32)
 else()
     target_sources(Siphon PRIVATE Source/SystemAudioCapture_stub.cpp)
 endif()

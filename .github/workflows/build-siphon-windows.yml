@@ -1,0 +1,118 @@
+name: Build Siphon (Windows app)
+
+on:
+  push:
+    branches: [ main, siphon ]
+    paths: [ 'siphon/**', 'packaging/READ_ME-Siphon-Windows.txt', '.github/workflows/build-siphon-windows.yml' ]
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure (x64)
+        run: cmake -S siphon -B build-siphon -A x64
+
+      - name: Build
+        run: cmake --build build-siphon --config Release --target Siphon SiphonAnalysisTest --parallel 4
+
+      - name: Test BPM + key labels
+        shell: pwsh
+        run: |
+          $t = Get-ChildItem -Recurse build-siphon -Filter SiphonAnalysisTest.exe | Select-Object -First 1
+          & $t.FullName
+          if ($LASTEXITCODE -ne 0) { throw "analysis test failed" }
+
+      - name: Verify the app (64-bit, no extra runtime, launch)
+        shell: pwsh
+        run: |
+          $exe = "build-siphon/Siphon_artefacts/Release/Siphon.exe"
+          if (!(Test-Path $exe)) { throw "Siphon.exe missing" }
+          $bytes = [IO.File]::ReadAllBytes($exe); $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          $machine = [BitConverter]::ToUInt16($bytes, $pe + 4)
+          "Machine: 0x{0:X4} (8664 = x64)" -f $machine
+          if ($machine -ne 0x8664) { throw "not x64" }
+          $dump = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          if ($dump) {
+            $deps = & $dump.FullName /dependents $exe | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+            "DLLs: $($deps -join ', ')"
+            if ($deps -match 'VCRUNTIME|MSVCP') { throw "needs the VC++ runtime" }
+          }
+          "Size: $((Get-Item $exe).Length) bytes"
+          $p = Start-Process $exe -PassThru
+          Start-Sleep 12
+          if ($p.HasExited) { throw "Siphon exited early (code $($p.ExitCode))" }
+          "Siphon launched and is still running after 12 s"
+          Stop-Process -Id $p.Id -Force
+
+      - name: Package for Payhip (TokenWise-Siphon-Windows.zip)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item build-siphon/Siphon_artefacts/Release/Siphon.exe stage/
+          $iss = @'
+          [Setup]
+          AppId={{6E2B9C41-3F7A-4C8D-9B15-53495048304E}
+          AppName=Siphon
+          AppVersion=1.0.1
+          AppPublisher=TokenWise
+          AppPublisherURL=https://tokenwisemusic.com
+          DefaultDirName={autopf}\TokenWise\Siphon
+          DefaultGroupName=TokenWise
+          DisableProgramGroupPage=yes
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          PrivilegesRequired=lowest
+          PrivilegesRequiredOverridesAllowed=dialog
+          MinVersion=10.0
+          OutputDir=out
+          OutputBaseFilename=TokenWise-Siphon-Setup
+          UninstallDisplayIcon={app}\Siphon.exe
+          UninstallDisplayName=Siphon by TokenWise
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+
+          [Tasks]
+          Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"
+
+          [Files]
+          Source: "stage\Siphon.exe"; DestDir: "{app}"; Flags: ignoreversion
+
+          [Icons]
+          Name: "{group}\Siphon"; Filename: "{app}\Siphon.exe"
+          Name: "{autodesktop}\Siphon"; Filename: "{app}\Siphon.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\Siphon.exe"; Description: "Open Siphon now"; Flags: nowait postinstall skipifsilent
+          '@
+          $iss | Set-Content -Encoding UTF8 siphon.iss
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc siphon.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+          # silent install test, then uninstall
+          $inst = Start-Process out/TokenWise-Siphon-Setup.exe -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/CURRENTUSER','/NORESTART' -Wait -PassThru
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs\TokenWise\Siphon\Siphon.exe'
+          if ($inst.ExitCode -ne 0 -or !(Test-Path $installed)) { throw "installer test failed ($($inst.ExitCode))" }
+          "installer test OK: $installed"
+          Get-Process Siphon -ErrorAction SilentlyContinue | Stop-Process -Force
+          Start-Process (Join-Path $env:LOCALAPPDATA 'Programs\TokenWise\Siphon\unins000.exe') -ArgumentList '/VERYSILENT' -Wait
+
+          $d = "pay/TokenWise-Siphon-Windows"
+          New-Item -ItemType Directory -Force "$d/Portable" | Out-Null
+          Copy-Item out/TokenWise-Siphon-Setup.exe $d/
+          Copy-Item stage/Siphon.exe "$d/Portable/"
+          Copy-Item packaging/READ_ME-Siphon-Windows.txt "$d/READ_ME.txt"
+          Compress-Archive -Path $d -DestinationPath pay/TokenWise-Siphon-Windows.zip -Force
+          "ZIP SIZE BYTES: $((Get-Item pay/TokenWise-Siphon-Windows.zip).Length)"
+          (Get-FileHash pay/TokenWise-Siphon-Windows.zip).Hash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TokenWise-Siphon-Windows
+          path: pay/TokenWise-Siphon-Windows.zip
+          compression-level: 0

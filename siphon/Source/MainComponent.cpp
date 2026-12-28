@@ -1,6 +1,14 @@
 #include "MainComponent.h"
 #include "BinaryData.h"
 
+#if JUCE_MAC
+ #define SIPHON_COMPUTER "Mac"
+ #define SIPHON_IS_MAC 1
+#else
+ #define SIPHON_COMPUTER "PC"
+ #define SIPHON_IS_MAC 0
+#endif
+
 namespace
 {
 const juce::Colour bg       (0xff0d0d10);
@@ -84,7 +92,7 @@ MainComponent::MainComponent()
         if (z2 > 0) { fifoBuf.copyFrom (0, s2, l + z1, z2); fifoBuf.copyFrom (1, s2, r + z1, z2); }
         fifo.finishedWrite (z1 + z2);
     };
-    capture.onStarted = [this] { setStatus ("REC  listening to everything your Mac plays", recRed); };
+    capture.onStarted = [this] { setStatus (juce::String ("REC  listening to everything your ") + SIPHON_COMPUTER + " plays", recRed); };
     capture.onError = [this] (const juce::String& msg)
     {
         recording = false;
@@ -123,7 +131,7 @@ void MainComponent::startRecording()
     fifo.reset();
     recording = true;
     recordStartMs = juce::Time::getMillisecondCounterHiRes();
-    setStatus ("Asking macOS for audio access...", textDim);
+    setStatus (SIPHON_IS_MAC ? "Asking macOS for audio access..." : "Starting...", textDim);
     if (! capture.isRunning()) capture.start();
     updateButtons();
 }
@@ -237,7 +245,7 @@ void MainComponent::timerCallback()
         if (room == 0 && recording) { stopRecording(); setStatus ("Stopped at the 10 minute limit", lime); }
     }
     if (recording && capture.isRunning())
-        setStatus ("REC  " + timeString ((double) take.size() / take.sampleRate) + "  listening to everything your Mac plays", recRed);
+        setStatus ("REC  " + timeString ((double) take.size() / take.sampleRate) + "  listening to everything your " + juce::String (SIPHON_COMPUTER) + " plays", recRed);
     if (! player.playing && playBtn.getButtonText() == "PAUSE") updateButtons();
     repaint (waveArea().expanded (4));
 }
@@ -295,7 +303,7 @@ void MainComponent::paint (juce::Graphics& g)
     g.fillEllipse (178.0f, 28.0f, 8.0f, 8.0f);
     g.setFont (juce::Font (juce::FontOptions (mono).withHeight (12.0f)));
     g.setColour (textDim);
-    g.drawText ("catch any sound your Mac plays", 200, 14, 320, 36, juce::Justification::centredLeft);
+    g.drawText (juce::String ("catch any sound your ") + SIPHON_COMPUTER + " plays", 200, 14, 320, 36, juce::Justification::centredLeft);
 
     // clip info
     juce::String meta;
